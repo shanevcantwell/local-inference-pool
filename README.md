@@ -17,12 +17,14 @@ When running multiple inference servers with JIT model loading, two things go wr
 
 2. **Load imbalance** -- Without coordination, requests pile onto one server while others sit idle.
 
-`local-inference-pool` solves both by tracking per-server state: which model is loaded, how many slots are active, and refusing to dispatch a different model until the current one drains.
+`local-inference-pool` solves both by tracking per-server state: which model holds slots, how many slots are active, and refusing to dispatch a different model until the current one drains.
 
 ## Install
 
+Set `LIP_TAG` to the release tested by your application. The examples below describe `v0.6.0` and `v0.7.0`.
+
 ```bash
-pip install git+https://github.com/shanevcantwell/local-inference-pool.git@v0.1.0
+pip install "git+https://github.com/shanevcantwell/local-inference-pool.git@${LIP_TAG:?set LIP_TAG to a tested tag}"
 ```
 
 ## Usage
@@ -37,10 +39,14 @@ await pool.refresh_all_manifests()  # Fetch /v1/models from each server
 
 # Atomic acquire -- returns URL or None
 url = pool.find_and_acquire("qwen2.5-7b")
-if url:
-    # ... make your HTTP call ...
-    pool.release_server(url)
+if url is not None:
+    try:
+        pass  # Make your inference call here.
+    finally:
+        pool.release_server(url)
 ```
+
+Manifest refresh sends `GET /v1/models` to each configured server and expects JSON such as `{"data":[{"id":"qwen2.5-7b"}]}`. Supply string IDs: the current parser does not validate their types and treats a missing `data` key as an empty list.
 
 `find_and_acquire()` is **synchronous and atomic**. It:
 - Checks which servers have the requested model
@@ -60,7 +66,7 @@ await pool.refresh_all_manifests()
 
 dispatcher = ConcurrentDispatcher(pool)
 
-# Submit returns a server URL when one becomes available
+# A returned URL already has one slot charged.
 url = await dispatcher.submit("qwen2.5-7b")
 try:
     # ... make your HTTP call to url ...
@@ -69,11 +75,9 @@ finally:
     pool.release_server(url)
 ```
 
-The dispatcher maintains a queue of pending requests and matches them to servers as slots free up. Features:
+`submit()` checks the cached inventory before enqueueing. If the model disappears once queued, the call can keep waiting rather than raising a missing-model error. Its `timeout` (default 60 seconds; `None` disables it) bounds this call's wait for a slot, not inference. The dispatcher rotates past blocked requests so other models can proceed.
 
-- **Head-of-line blocking avoidance** -- rotates past blocked requests so a different model can proceed
-- **Cancellation safety** -- if a caller cancels after a server was acquired, the slot is released back to the pool
-- **Background processing** -- a single loop manages the queue, waking on slot releases or new submissions
+If `submit()` raises on cancellation or timeout, the caller has no slot to release. Once it returns a URL, the caller owns one slot, even if inference is cancelled. Call **either** `release_server()` **or** `report_server_error()` for that grant, never both: reporting also releases a slot and clears that server's advertised models. See the [consumer guide](docs/CONSUMER_GUIDE.md) for a connection-failure example and manifest parsing details.
 
 ### ServerConfig -- Per-Server State
 
@@ -94,7 +98,7 @@ config.is_busy           # True when active_requests >= max_concurrent
 
 **`current_model` drain guard** -- The key safety mechanism. A server won't accept Model B while Model A has active requests. This prevents LM Studio's JIT loader from unloading a model mid-inference. When all requests drain, the guard resets.
 
-**No HTTP calls** -- The pool and dispatcher manage *slots*, not requests. Your application makes its own HTTP calls to the acquired server URL. This keeps the library transport-agnostic and avoids coupling to any specific streaming implementation.
+**No inference HTTP calls** -- The pool fetches model manifests. Your application sends inference requests to the acquired server URL and handles the responses.
 
 **Zero application imports** -- No dependencies on any consuming application. Safe to share across projects with different adapter patterns.
 

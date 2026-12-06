@@ -2,20 +2,38 @@
 
 Practical guidance for projects integrating `local-inference-pool`. Based on lessons learned in [prompt-prix](https://github.com/shanevcantwell/prompt-prix).
 
-## 1. The Library Does Slots, Not HTTP Calls
+## 1. Waiting for a slot and returning it
 
-`submit()` returns a URL. You make your own HTTP call, then release. Don't wrap the pool in a higher-level "just give me the response" abstraction — that's what your adapter layer does.
+**Before enqueueing**, `submit(model_id)` checks the cached inventories. If no server advertises any models, it raises `NoModelsAvailableError`. If valid manifests advertise only other models, it raises `ModelNotAvailableError`. If the last server advertising that model drops it **after enqueueing**, the dispatcher does not repeat this preflight. The call can stay queued until its deadline (`DispatcherTimeoutError`), or indefinitely with `timeout=None`. The default is 60 seconds per submission, not a timer that resets on progress or a timeout for your inference call.
+
+**Once `submit()` returns a URL**, you own one slot on that server. The same applies to a non-`None` result from `find_and_acquire()`. If `submit()` raises on timeout or cancellation instead, the dispatcher handles cleanup; do not release anything. After a grant, release even on cancellation, and for streaming requests hold the slot until you finish or close the stream.
+
+Normally call `release_server(url)`. If a transport failure warrants taking that server out of rotation, call `report_server_error(url, error)` **instead**: it clears the advertised models, stores the error and releases one slot. Neither method checks who owns the slot. Calling both can release another request's slot.
 
 ```python
-url = await dispatcher.submit(model_id)
-try:
-    async with httpx.AsyncClient() as client:
-        response = await client.post(f"{url}/v1/chat/completions", ...)
-finally:
-    pool.release_server(url)
+import httpx
+
+async def chat(dispatcher, client: httpx.AsyncClient, model_id, messages):
+    connection_error = None
+    url = await dispatcher.submit(model_id)
+    try:
+        response = await client.post(
+            f"{url}/v1/chat/completions",
+            json={"model": model_id, "messages": messages},
+        )
+        response.raise_for_status()
+        return response.json()
+    except httpx.ConnectError as exc:
+        connection_error = exc
+        raise
+    finally:
+        if connection_error is None:
+            dispatcher.pool.release_server(url)
+        else:
+            dispatcher.pool.report_server_error(url, str(connection_error))
 ```
 
-The `finally` is critical. A leaked slot is a silent deadlock — the server looks busy forever, and queued requests wait indefinitely.
+This example reports only a failure to connect. Success, an HTTP error response, invalid response JSON and caller cancellation all take the ordinary release path. A reported server can advertise models again on a later successful manifest refresh.
 
 ## 2. `find_and_acquire()` Is Sync for a Reason
 
@@ -66,14 +84,16 @@ The VRAM swap cost (~30-60s) almost always exceeds the tail-idle cost of gating 
 
 When `active_requests` drops to zero, `current_model` goes to `None`. The server is free for any model. If your application has idle periods between batches, the guard resets naturally — no stale state to worry about.
 
-## 6. Manifest Refresh Returns All Downloaded Models
+## 6. What to serve at `/v1/models`
 
-`refresh_all_manifests()` hits `/v1/models` on each server. With LM Studio's JIT loading enabled, this returns **all downloaded models**, not just the currently loaded one. This is correct — the pool needs to know what *could* be loaded. The drain guard handles the "what *is* loaded" concern.
+`await pool.refresh_all_manifests()` sends `GET {server_url}/v1/models` to each configured server, with `Authorization: Bearer <api_key>` if that server has a nonempty key. Return a successful response with a JSON object whose `data` is an array of objects with **string** IDs, e.g. `{"data":[{"id":"qwen2.5-7b"}]}`. `{"data":[]}` advertises no models. The call updates each server's `available_models` and returns `None`. Advertised means available for routing, not necessarily loaded in memory.
+
+The parser in `v0.6.0` and `v0.7.0` is not a schema validator:
+
+- Extra fields are ignored. Missing `data` looks like `{"data":[]}`: an empty list with `last_refresh_error=None`.
+- A present `id` is copied without a type check. A numeric ID can enter the cache unchanged; an unhashable ID can break the later inventory union. Do not rely on this tolerance or expect coercion to a string.
+- Invalid JSON, `data: null`, or an entry missing `id` clears the **whole list for that server** and sets `last_refresh_error`, as do HTTP status and connection failures. Inspect per-server state rather than treating a completed refresh as proof that all manifests were valid.
 
 ## 7. Pin to a Tag
 
-```
-"local-inference-pool @ git+https://github.com/shanevcantwell/local-inference-pool.git@v0.1.0"
-```
-
-Not `@main`. Each consuming project bumps the pin independently when ready. This prevents one project's changes from breaking another.
+Pin your Git dependency to the tag tested by your application, not `@main`. The admission and slot-cleanup behavior above applies to `v0.6.0` and `v0.7.0`; catch the exception types rather than matching diagnostic text, which differs between tags.
